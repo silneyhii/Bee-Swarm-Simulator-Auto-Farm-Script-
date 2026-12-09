@@ -1,0 +1,415 @@
+-- Bee Swarm Simulator Auto-Farm Script v2
+-- Optimized for Xeno Executor with proper field/sprinkler data
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local localPlayer = Players.LocalPlayer
+local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+
+-- All field names in the game
+local FIELDS = {
+    "Sunflower Field",
+    "Dandelion Field", 
+    "Mushroom Field",
+    "Blue Flower Field",
+    "Clover Field",
+    "Strawberry Field",
+    "Spider Field",
+    "Bamboo Field",
+    "Pineapple Patch",
+    "Cactus Field",
+    "Pumpkin Patch",
+    "Pine Tree Forest",
+    "Rose Field",
+    "Mountain Top Field",
+    "Coconut Field",
+    "Pepper Patch",
+    "Stump Field"
+}
+
+-- All sprinkler types in the game
+local SPRINKLERS = {
+    "Basic Sprinkler",
+    "Silver Soakers",
+    "Golden Gushers", 
+    "Diamond Drenchers",
+    "The Supreme Saturator"
+}
+
+-- Configuration
+local CONFIG = {
+    FARM_SPEED = 90,
+    WALK_SPEED = 200,
+    AUTO_DIG_DELAY = 0.15,
+    SPRINKLER_CHECK_INTERVAL = 3,
+    FIELD_SWITCH_DELAY = 0.5,
+}
+
+-- State management
+local state = {
+    isFarming = false,
+    currentField = nil,
+    targetField = "Sunflower Field",
+    sprinklerType = "Basic Sprinkler",
+    availableLocations = {},
+    beeCount = 0,
+}
+
+-- Helper: Safe wait
+function safeWait(time)
+    if time then task.wait(time) end
+end
+
+-- Helper: Get bee count from game data
+function getBeeCount()
+    local success, result = pcall(function()
+        -- Try multiple methods to get bee count
+        local beeModule = game.ReplicatedStorage.Modules.Bees
+        if beeModule then
+            return beeModule:GetTotalBees(localPlayer) or 0
+        end
+        
+        -- Fallback: Count from character
+        local count = 0
+        for _, child in ipairs(character:GetChildren()) do
+            if child.Name:find("Bee") then
+                count = count + 1
+            end
+        end
+        return count
+    end)
+    
+    if success and result then
+        state.beeCount = result
+        return result
+    end
+    
+    return state.beeCount or 0
+end
+
+-- Helper: Determine available locations based on bee count
+function updateAvailableLocations()
+    local beeCount = getBeeCount()
+    state.availableLocations = {}
+    
+    -- Location unlock thresholds (approximate)
+    if beeCount >= 0 then table.insert(state.availableLocations, "Meadow") end
+    if beeCount >= 5 then table.insert(state.availableLocations, "Hill") end
+    if beeCount >= 10 then table.insert(state.availableLocations, "Dirt Patches") end
+    if beeCount >= 20 then table.insert(state.availableLocations, "Caves") end
+    if beeCount >= 30 then table.insert(state.availableLocations, "Volcano") end
+    
+    return state.availableLocations
+end
+
+-- Helper: Detect sprinkler type from inventory/placed items
+function detectSprinklerType()
+    local success, result = pcall(function()
+        -- Check for placed sprinklers on fields
+        local fields = game.Workspace:GetChildren()
+        
+        for _, field in ipairs(fields) do
+            if field.Name:find("Field") then
+                for _, child in ipairs(field:GetChildren()) do
+                    if child.Name == "BasicSprinkler" then return "Basic Sprinkler" end
+                    if child.Name == "SilverSoakers" then return "Silver Soakers" end
+                    if child.Name == "GoldenGushers" then return "Golden Gushers" end
+                    if child.Name == "DiamondDrenchers" then return "Diamond Drenchers" end
+                    if child.Name == "TheSupremeSaturator" then return "The Supreme Saturator" end
+                end
+            end
+        end
+        
+        -- Check inventory for sprinkler items
+        local backpack = character:FindFirstChild("Backpack") or character:FindFirstChild("Inventory")
+        if backpack then
+            for _, item in ipairs(backpack:GetChildren()) do
+                if item.Name == "BasicSprinkler" then return "Basic Sprinkler" end
+                if item.Name == "SilverSoakers" then return "Silver Soakers" end
+                if item.Name == "GoldenGushers" then return "Golden Gushers" end
+                if item.Name == "DiamondDrenchers" then return "Diamond Drenchers" end
+                if item.Name == "TheSupremeSaturator" then return "The Supreme Saturator" end
+            end
+        end
+        
+        return "Basic Sprinkler" -- Default fallback
+    end)
+    
+    if success and result then
+        state.sprinklerType = result
+        return result
+    end
+    
+    return state.sprinklerType or "Basic Sprinkler"
+end
+
+-- Helper: Find field by location name
+function findField(locationName)
+    local fields = game.Workspace:GetChildren()
+    
+    for _, field in ipairs(fields) do
+        if field.Name == ("Field_%s"):format(locationName) then
+            return field
+        end
+        
+        -- Check for location tag on field
+        if field:FindFirstChild("Location") and field.Location.Value == locationName then
+            return field
+        end
+    end
+    
+    return nil
+end
+
+-- Helper: Get field position
+function getFieldPosition(field)
+    if not field then return nil end
+    
+    local pos = field.Position
+    -- Offset to center of field for farming
+    return Vector3.new(pos.X, pos.Y + 5, pos.Z)
+end
+
+-- Core: Auto-fly to field using TweenService
+function flyToField(targetPos)
+    if not targetPos then return false end
+    
+    local humanoid = character:FindFirstChild("Humanoid") or character:FindFirstChild("Animator")
+    if not humanoid then return false end
+    
+    -- Set walk speed for faster movement
+    pcall(function()
+        humanoid.WalkSpeed = CONFIG.WALK_SPEED
+    end)
+    
+    -- Calculate direction and distance
+    local startPos = character:GetPivot().Position
+    local direction = (targetPos - startPos).Unit
+    local distance = (targetPos - startPos).Magnitude
+    
+    if distance < 2 then return true end -- Already close enough
+    
+    -- Tween flight animation
+    local flyTime = math.min(distance / CONFIG.FARM_SPEED, 3)
+    
+    local tweenInfo = TweenInfo.new(
+        flyTime,
+        Enum.EasingStyle.Linear,
+        Enum.EasingDirection.Out,
+        0,
+        false,
+        0
+    )
+    
+    -- Create temporary flight object for animation
+    local flightObj = Instance.new("Part")
+    flightObj.Name = "FlightAnim"
+    flightObj.Size = Vector3.new(1, 1, 1)
+    flightObj.Position = character:GetPivot().Position
+    flightObj.Anchored = true
+    flightObj.Parent = game.Workspace
+    
+    local tween = TweenService:Create(flightObj, tweenInfo, {
+        Position = targetPos
+    })
+    
+    tween:Play()
+    
+    -- Move character along with tween
+    while tween:IsPlaying() do
+        pcall(function()
+            character:SetPivot(CFrame.new(targetPos))
+        end)
+        safeWait(0.05)
+    end
+    
+    flightObj:Destroy()
+    
+    return true
+end
+
+-- Core: Auto-dig functionality
+function autoDig(field)
+    if not field then return false end
+    
+    local success = pcall(function()
+        -- Find dig spots on the field
+        for _, child in ipairs(field:GetChildren()) do
+            if child.Name == "DigSpot" or child.Name == "ItemSpawn" then
+                -- Interact with dig spot
+                local trigger = child:FindFirstChild("Trigger") or child
+                if trigger then
+                    pcall(function()
+                        trigger:Activate()
+                    end)
+                    
+                    safeWait(CONFIG.AUTO_DIG_DELAY)
+                    return true
+                end
+            end
+        end
+        
+        -- If no specific dig spot, try field interaction
+        local interact = field:FindFirstChild("Interact") or field:FindFirstChild("Trigger")
+        if interact then
+            pcall(function()
+                interact:Activate()
+            end)
+            safeWait(CONFIG.AUTO_DIG_DELAY)
+            return true
+        end
+        
+        return false
+    end)
+    
+    return success
+end
+
+-- Core: Auto-sprinkler functionality
+function autoSprinkle(field)
+    if not field then return false end
+    
+    local sprinklerType = detectSprinklerType()
+    
+    local success = pcall(function()
+        -- Find flowers that need watering
+        for _, child in ipairs(field:GetChildren()) do
+            if child.Name:find("Flower") or child.Name == "Plant" then
+                -- Check if flower needs water (has wilted state)
+                local health = child:FindFirstChild("Health") or child:FindFirstChild("WaterLevel")
+                
+                if health and health.Value < 100 then
+                    -- Use appropriate sprinkler
+                    local sprinkleEvent = game.ReplicatedStorage:FindFirstChild("Events"):FindFirstChild("UseSprinkler")
+                    
+                    if sprinkleEvent then
+                        pcall(function()
+                            sprinkleEvent:FireServer(child, sprinklerType)
+                        end)
+                        
+                        safeWait(0.1)
+                        return true
+                    end
+                end
+            end
+        end
+        
+        return false
+    end)
+    
+    return success
+end
+
+-- Core: Start auto-farm loop
+function startAutoFarm(fieldName)
+    state.isFarming = true
+    
+    -- Update location availability and bee count
+    updateAvailableLocations()
+    getBeeCount()
+    
+    while state.isFarming do
+        try:
+            -- Find target field
+            local targetField = findField(fieldName)
+            
+            if not targetField then
+                print("Error: Field '" .. fieldName .. "' not found")
+                break
+            end
+            
+            state.targetField = targetField
+            
+            -- Fly to field
+            local fieldPos = getFieldPosition(targetField)
+            flyToField(fieldPos)
+            
+            safeWait(CONFIG.FIELD_SWITCH_DELAY)
+            
+            -- Auto-dig loop on this field
+            for i = 1, 5 do -- Dig multiple times per field visit
+                autoDig(targetField)
+                
+                -- Occasionally use sprinkler
+                if i % 3 == 0 then
+                    autoSprinkle(targetField)
+                end
+                
+                safeWait(0.5)
+            end
+            
+        catch (err):
+            print("Auto-farm error: " .. err)
+            safeWait(1)
+        finally:
+            -- Continue to next iteration or exit
+        end
+    end
+    
+    state.isFarming = false
+end
+
+-- Core: Stop auto-farm
+function stopAutoFarm()
+    state.isFarming = false
+end
+
+-- UI: Create simple control interface with field selection menu
+function createUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "BeeFarmUI"
+    screenGui.Parent = localPlayer.PlayerGui
+    
+    -- Main frame
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 300, 0, 450)
+    mainFrame.Position = UDim2.new(1, -310, 0, 10)
+    mainFrame.BackgroundColor3 = Color3.new(0.1, 0.1, 0.1)
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Parent = screenGui
+    
+    -- Title
+    local title = Instance.new("TextLabel")
+    title.Text = "Bee Auto-Farm v2"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 16
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.Size = UDim2.new(1, 0, 0, 30)
+    title.Position = UDim2.new(0, 0, 0, 0)
+    title.Parent = mainFrame
+    
+    -- Location info label
+    local locationLabel = Instance.new("TextLabel")
+    locationLabel.Text = "Locations: Loading..."
+    locationLabel.Font = Enum.Font.Gotham
+    locationLabel.TextSize = 12
+    locationLabel.TextColor3 = Color3.new(0.8, 0.8, 0.8)
+    locationLabel.Size = UDim2.new(1, -10, 0, 20)
+    locationLabel.Position = UDim2.new(0, 5, 0, 35)
+    locationLabel.Parent = mainFrame
+    
+    -- Sprinkler info label
+    local sprinklerLabel = Instance.new("TextLabel")
+    sprinklerLabel.Text = "Sprinkler: Detecting..."
+    sprinklerLabel.Font = Enum.Font.Gotham
+    sprinklerLabel.TextSize = 12
+    sprinklerLabel.TextColor3 = Color3.new(0.8, 0.8, 0.8)
+    sprinklerLabel.Size = UDim2.new(1, -10, 0, 20)
+    sprinklerLabel.Position = UDim2.new(0, 5, 0, 60)
+    sprinklerLabel.Parent = mainFrame
+    
+    -- Bee count label
+    local beeCountLabel = Instance.new("TextLabel")
+    beeCountLabel.Text = "Bees: Loading..."
+    beeCountLabel.Font = Enum.Font.Gotham
+    beeCountLabel.TextSize = 12
+    beeCountLabel.TextColor3 = Color3.new(0.8, 0.8, 0.8)
+    beeCountLabel.Size = UDim2.new(1, -10, 0, 20)
+    beeCountLabel.Position = UDim2.new(0, 5, 0, 85)
+    beeCountLabel.Parent = mainFrame
+    
+    -- Field selection dropdown (simplified as text button showing current field)
+    local fieldButton = Instance.new("TextButton")
+    fieldButton.Text = "Field: Sunflower Field"
+    fieldButton.Font = Enum.Font.G
